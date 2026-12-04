@@ -932,6 +932,64 @@ def _loss_device_following():
     return f"模块常量故意指错后 RMSPELoss/MSPELoss 的 loss 差 {worst:.3e}"
 
 
+@check("子空间正交损失：理想协方差归零、beta=0 与 RMSPELoss 等价、反向梯度有限")
+def _subspace_loss_check():
+    """校验新增的 SubspaceRMSPELoss (orth / proj) 数值与微分性质。"""
+    import numpy as np
+    import torch
+
+    from src.criterions import (
+        RMSPELoss,
+        SubspaceOrthogonalLoss,
+        SubspaceRMSPELoss,
+        nominal_ula_steering,
+    )
+    from src.models import SubspaceNet
+    from src.utils import device, set_unified_seed
+
+    set_unified_seed(13)
+    doa = torch.deg2rad(torch.tensor([[-40.0, 20.0], [74.5, 89.8]], dtype=torch.float64, device=device))
+    A = nominal_ula_steering(doa, num_sensors=8).to(torch.complex64)
+    Rs = torch.diag(torch.tensor([10.0, 5.0], dtype=torch.complex64, device=device)).unsqueeze(0).expand(2, -1, -1)
+    Rz_ideal = A @ Rs @ A.conj().transpose(-2, -1) + torch.eye(8, dtype=torch.complex64, device=device).unsqueeze(0)
+
+    ideal_vals = {}
+    for mode in ("orth", "proj"):
+        v = SubspaceOrthogonalLoss(mode=mode)(Rz_ideal, doa).item()
+        ideal_vals[mode] = v
+        assert v < 1e-5, f"mode={mode} 理想协方差损失 {v:.3e} >= 1e-5"
+
+    model = SubspaceNet(tau=8, M=2, diff_method="root_music").to(device).train()
+    rx = torch.randn(4, 8, 16, 8, device=device)
+    doa4 = torch.deg2rad(
+        torch.tensor([[-40.0, 20.0], [-10.0, 50.0], [74.5, 89.8], [-65.0, 12.0]],
+                     dtype=torch.float64, device=device)
+    )
+    pred, _, _, Rz = model(rx)
+    ref = RMSPELoss()(pred, doa4).item()
+    eq = SubspaceRMSPELoss(beta=0.0, mode="orth")(pred, doa4, Rz).item()
+    assert abs(ref - eq) == 0.0, f"beta=0 与 RMSPELoss 不等价: {ref} vs {eq}"
+
+    for mode in ("orth", "proj"):
+        model.zero_grad()
+        pred, _, _, Rz = model(rx)
+        total, l_rmspe, l_sub = SubspaceRMSPELoss(beta=0.1, mode=mode)(
+            pred, doa4, Rz, return_components=True
+        )
+        assert torch.isfinite(total) and torch.isfinite(l_rmspe) and torch.isfinite(l_sub)
+        total.backward()
+        bad = [
+            name for name, p in model.named_parameters()
+            if p.grad is None or not torch.isfinite(p.grad).all()
+        ]
+        assert not bad, f"mode={mode} 反传出现缺失或非有限梯度: {bad}"
+
+    return (
+        f"理想协方差 orth={ideal_vals['orth']:.1e} proj={ideal_vals['proj']:.1e}；"
+        "beta=0 逐位等价；SubspaceNet 端到端反传梯度全部有限"
+    )
+
+
 @check("esprit 的批量实现与逐样本原始实现等价（仅 esprit 分支）")
 def _esprit_equivalence():
     """src/models.py 的 esprit 原本是逐样本循环（文档 §16.9）。

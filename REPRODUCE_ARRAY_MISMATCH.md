@@ -1968,9 +1968,12 @@ python tools/analysis/plot_residual_comparison.py \
 第 20/40/80 轮是 0.0140 / 0.0201 / 0.0073，res 第 1 点是 0.0085 / 0.0067 / 0.0122，都不
 是"越训越差"。所以 40 epoch 是协议选择，不是纠错。
 
-真正和"多训会不会更差"有关的是另一件事：`train_one` 最后 `torch.save` 的是**最后一个
-epoch** 的权重，而 `train_model` 内部按验证 loss 存过的最好权重（`out_dir/<tag>`，无扩展
-名）会被它覆盖。也就是说评估用的从来不是 best-val 模型。以后要动训练循环，先改这里。
+关于 best-val（早先这里写反了，2026-11-16 核对后更正）：`train_model` 在验证 loss 创新低
+时存 `out_dir/<tag>`（无扩展名），并在函数末尾把 `best_model_wts` 载回 `model`
+（`src/training.py:448-452`）；`train_one` 随后存的 `<tag>.pt` 因此与那个无扩展名文件
+**逐字节相同**（`md5sum` 核对过），评估用的**就是** best-val 权重。要注意的是 u=1 这类
+点的 best epoch 很早（base 40 epoch 那次是第 10 轮），所以"训 80 轮"对最难的点实际等于
+用一个很浅的模型，这一点在解释 40/80 轮差异时不能忽略。
 
 为了多种子，`train_one` 现在接受 `--init_seed`，权重名与 JSON 都带种子
 （`..._base_s1234.pt`），不同种子不会互相覆盖——`train_one` 对已存在的 ckpt 是跳过而不是

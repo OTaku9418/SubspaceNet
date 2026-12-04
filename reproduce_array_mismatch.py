@@ -113,9 +113,14 @@ DEVICE = _early_device()
 
 from src.data_handler import create_dataset, read_data  # noqa: E402
 from src.methods import Esprit, MUSIC, RootMUSIC  # noqa: E402
-from src.models import ModelGenerator, esprit as esprit_batched, root_music as root_music_batched  # noqa: E402
+from src.models import (  # noqa: E402
+    ModelGenerator,
+    esprit as esprit_batched,
+    root_music as root_music_batched,
+    root_music_with_selected_roots,
+)
 from src.plotting import initialize_figures  # noqa: E402
-from src.system_model import SystemModel, SystemModelParams  # noqa: E402
+from src.system_model import SystemModel, SystemModelParams, _num_tag  # noqa: E402
 from src.training import TrainingParams, train_model  # noqa: E402
 from src.utils import R2D, set_unified_seed  # noqa: E402
 
@@ -146,12 +151,21 @@ BIAS = 0.0             # 重要: 显式关闭参考代码默认的 0.05 共享�
 PHASE_GAUGE = "ramp"
 
 SCENARIOS = {
-    # 场景 1: 阵元间距失配, 训练/评估用的 eta 网格
+    # 场景 1: 阵元间距失配 (原论文式 (21) / 原代码: (d + δ_m)*m, 带 m 放大)
     "spacing": {
         "sweep_param": "eta",
         "grid": [0.025, 0.05, 0.10, 0.15],
         "train_at": 0.10,   # 论文未说明训练时 eta; 取网格中偏上值作主模型
         "folder": "array_mismatch_spacing",
+    },
+    # 场景 1b: 独立阵元位置失配 (不带 m 放大: x_m = m*d + δ_m, δ_m ~ U(-eta, eta) [λ])
+    "spacing_pos": {
+        "sweep_param": "eta",
+        "grid": [0.0, 0.005, 0.0125, 0.025, 0.05, 0.075, 0.10, 0.15],
+        "train_at": 0.10,
+        "folder": "array_mismatch_spacing_pos",
+        "shared_array_mismatch": False,
+        "spacing_mode": "additive",
     },
     # 场景 2: 导向矢量加噪
     "sv_noise": {
@@ -214,6 +228,189 @@ ARCHS = {"base": "SubspaceNet", "res": "SubspaceNetResidual"}
 # 两臂的初始权重取决于进程启动的 RNG 状态 => A/B 会混进 20% 量级的种子噪声.
 # 多种子实验用 --init_seed 覆盖; 权重名和 JSON 都会带上这个值, 不同种子不会互相覆盖.
 INIT_SEED = 1234
+
+# 训练损失配置:
+#   rmspe         = 原始 RMSPELoss (老基线, 权重命名与历史逐字一致, 保持旧缓存 100% 命中)
+#   subspace_orth = RMSPELoss + beta * (1/NM)||U_n^H A(theta)||_F^2  (归一化导向矢量正交)
+#   subspace_proj = RMSPELoss + beta * (1/M) Tr(U_n^H P_A U_n)       (QR 正交投影子空间弦距)
+LOSS_CHOICES = ("rmspe", "subspace_orth", "subspace_proj")
+DEFAULT_SUBSPACE_BETA = 0.1
+VAL_METRIC_CHOICES = ("total", "rmspe")
+
+# 学习率调度配置:
+#   step   = StepLR(step_size, gamma), 默认 step=80, gamma=0.2 (历史口径, 80 轮内恒定 lr)
+#   cosine = CosineAnnealingLR(T_max=epochs, eta_min=min_lr)
+SCHEDULER_CHOICES = ("step", "cosine")
+DEFAULT_MIN_LR = 1e-5
+
+
+def resolve_loss_config(
+    loss: str = "rmspe",
+    beta: float | None = None,
+    val_metric: str = "total",
+) -> tuple[str, float, str]:
+    """校验并规范化训练损失参数 ``(loss, beta, val_metric)``。"""
+    if loss not in LOSS_CHOICES:
+        raise ValueError(f"--loss 只能是 {list(LOSS_CHOICES)}, 收到 {loss!r}")
+    if val_metric not in VAL_METRIC_CHOICES:
+        raise ValueError(f"--val_metric 只能是 {list(VAL_METRIC_CHOICES)}, 收到 {val_metric!r}")
+    if loss == "rmspe":
+        if beta is not None and float(beta) != 0.0:
+            raise ValueError(
+                f"--loss rmspe 不支持非零 --beta ({beta}); "
+                "要启用子空间正交惩罚请传 --loss subspace_orth 或 --loss subspace_proj"
+            )
+        return loss, 0.0, val_metric
+    eff_beta = DEFAULT_SUBSPACE_BETA if beta is None else float(beta)
+    if eff_beta < 0.0:
+        raise ValueError(f"--beta 必须 >= 0, 收到 {eff_beta}")
+    return loss, eff_beta, val_metric
+
+
+def resolve_scheduler_config(
+    scheduler: str = "step",
+    sched_step: int = SCHED_STEP,
+    sched_gamma: float = SCHED_GAMMA,
+    min_lr: float = DEFAULT_MIN_LR,
+    hold_epochs: int = 0,
+    epochs: int | None = None,
+) -> tuple[str, int, float, float, int]:
+    """校验并规范化学习率调度参数 ``(scheduler, sched_step, sched_gamma, min_lr, hold_epochs)``。"""
+    if scheduler not in SCHEDULER_CHOICES:
+        raise ValueError(f"--scheduler 只能是 {list(SCHEDULER_CHOICES)}, 收到 {scheduler!r}")
+    step_val = int(sched_step)
+    gamma_val = float(sched_gamma)
+    min_lr_val = float(min_lr)
+    hold_val = int(hold_epochs)
+    if step_val <= 0:
+        raise ValueError(f"--sched_step 必须 > 0, 收到 {step_val}")
+    if not (0.0 < gamma_val <= 1.0):
+        raise ValueError(f"--sched_gamma 必须在 (0, 1] 内, 收到 {gamma_val}")
+    if min_lr_val < 0.0:
+        raise ValueError(f"--min_lr 必须 >= 0, 收到 {min_lr_val}")
+    if hold_val < 0:
+        raise ValueError(f"--hold_epochs 必须 >= 0, 收到 {hold_val}")
+    if scheduler != "cosine" and hold_val > 0:
+        raise ValueError(f"--hold_epochs={hold_val} 仅支持 --scheduler cosine")
+    if scheduler == "cosine" and min_lr_val > LR:
+        raise ValueError(f"--min_lr ({min_lr_val}) 不应大于初始学习率 LR ({LR})")
+    if scheduler == "cosine" and epochs is not None and hold_val >= int(epochs):
+        raise ValueError(f"--hold_epochs ({hold_val}) 必须小于 --epochs ({epochs})")
+    return scheduler, step_val, gamma_val, min_lr_val, hold_val
+
+
+def _lr_tag(value: float) -> str:
+    """把学习率数值变成无小数点/无负号的文件名片段: 1e-5 -> 1em05, 1e-4 -> 0p0001。"""
+    return f"{float(value):g}".replace(".", "p").replace("-", "m")
+
+
+def _scheduler_tag(
+    scheduler: str = "step",
+    sched_step: int = SCHED_STEP,
+    sched_gamma: float = SCHED_GAMMA,
+    min_lr: float = DEFAULT_MIN_LR,
+    hold_epochs: int = 0,
+) -> str:
+    """返回非默认学习率调度的权重名后缀；默认 StepLR(80, 0.2) 返回空串以保持旧缓存 100% 命中。"""
+    if scheduler == "step":
+        if int(sched_step) == SCHED_STEP and abs(float(sched_gamma) - SCHED_GAMMA) < 1e-12:
+            return ""
+        return f"_step{int(sched_step)}g{_num_tag(sched_gamma)}"
+    if scheduler == "cosine":
+        if int(hold_epochs) > 0:
+            return f"_cos_h{int(hold_epochs)}_min{_lr_tag(min_lr)}"
+        return f"_cos_min{_lr_tag(min_lr)}"
+    raise ValueError(f"unsupported scheduler={scheduler!r}")
+
+
+def checkpoint_tag(
+    scenario: str,
+    value: float,
+    arch: str,
+    seed: int,
+    loss: str = "rmspe",
+    beta: float = 0.0,
+    epochs: int = EPOCHS,
+    val_metric: str = "total",
+    smoke: bool = False,
+    scheduler: str = "step",
+    sched_step: int = SCHED_STEP,
+    sched_gamma: float = SCHED_GAMMA,
+    min_lr: float = DEFAULT_MIN_LR,
+    hold_epochs: int = 0,
+) -> str:
+    """生成权重缓存文件名主干 (不含 .pt 扩展名)。
+
+    约定:
+      * ``loss == 'rmspe'`` 且使用默认调度 ``StepLR(80, 0.2)`` 时维持既有命名
+        ``{scenario}_{sweep}={val}_{arch}_s{seed}[_smoke]``, 保证历史权重 100% 命中缓存;
+      * 子空间损失额外带上 ``_{loss}_b{beta}_ep{epochs}[_val{val_metric}]``;
+      * 任何非默认调度（如 ``--scheduler cosine`` 或改 ``--sched_step/--sched_gamma``）
+        再追加调度后缀（rmspe 下同时补 ``_ep{epochs}``），与恒定 lr 权重彻底隔离。
+    """
+    cfg = SCENARIOS[scenario]
+    base = f"{scenario}_{cfg['sweep_param']}={value}".replace(".", "p")
+    tag = f"{base}_{arch}_s{seed}"
+    sched_suffix = _scheduler_tag(
+        scheduler=scheduler,
+        sched_step=sched_step,
+        sched_gamma=sched_gamma,
+        min_lr=min_lr,
+        hold_epochs=hold_epochs,
+    )
+    if loss != "rmspe":
+        tag = f"{tag}_{loss}_b{_num_tag(beta)}_ep{int(epochs)}"
+        if val_metric != "total":
+            tag = f"{tag}_val{val_metric}"
+        tag = f"{tag}{sched_suffix}"
+    elif sched_suffix:
+        tag = f"{tag}_ep{int(epochs)}{sched_suffix}"
+    if smoke:
+        tag = f"{tag}_smoke"
+    return tag
+
+
+def _error_stats(deg_errors: list[float]) -> dict:
+    """逐样本物理角度误差 (度) 的稳健统计: med/p90/p99/tail5(>5°占比%)/trim95。"""
+    arr = np.asarray(deg_errors, dtype=float).ravel()
+    if arr.size == 0:
+        return dict(med=float("nan"), p90=float("nan"), p99=float("nan"),
+                    tail5=float("nan"), trim95=float("nan"))
+    s = np.sort(arr)
+    keep = max(1, int(0.95 * s.size))
+    return dict(
+        med=float(np.median(s)),
+        p90=float(np.percentile(s, 90)),
+        p99=float(np.percentile(s, 99)),
+        tail5=float(100.0 * np.mean(s > 5.0)),
+        trim95=float(np.mean(s[:keep])),
+    )
+
+
+def _selected_inside_root_mags(roots, m: int) -> np.ndarray:
+    """从 RootMUSIC.narrowband 返回的已排序根列表中提取被选圆内前 M 个根的模长 |z|。"""
+    if roots is None:
+        return np.empty(0, dtype=float)
+    inside = [abs(r) for r in roots if (abs(r) - 1.0) < 0.0][:m]
+    return np.asarray(inside, dtype=float)
+
+
+def _root_mag_stats(mags_per_sample: list[np.ndarray]) -> dict:
+    """汇总测试集上被选极点模长 |z| 统计 (均值/中位/p10/每样本较弱根中位)。"""
+    valid = [np.asarray(v, dtype=float).ravel() for v in mags_per_sample if np.asarray(v).size > 0]
+    if not valid:
+        return dict(
+            zmag_mean=float("nan"), zmag_med=float("nan"),
+            zmag_p10=float("nan"), zmag_weak_med=float("nan"),
+        )
+    all_mags = np.concatenate(valid)
+    weak_mags = np.asarray([float(v.min()) for v in valid], dtype=float)
+    return dict(
+        zmag_mean=float(np.mean(all_mags)),
+        zmag_med=float(np.median(all_mags)),
+        zmag_p10=float(np.percentile(all_mags, 10)),
+        zmag_weak_med=float(np.median(weak_mags)),
+    )
 
 
 # ------------------------------------------------------------------------------
@@ -281,7 +478,8 @@ def as_pred_array(predictions) -> np.ndarray:
 def make_params(eta: float = 0.0, sv_noise_var: float = 0.0,
                 m: int = M_SOURCES, t: int = T_SNAPSHOTS,
                 gain_err_std: float = 0.0, phase_err_std_deg: float = 0.0,
-                shared_array_mismatch: bool = False) -> SystemModelParams:
+                shared_array_mismatch: bool = False,
+                spacing_mode: str = "scaled") -> SystemModelParams:
     """按复现要求构造 SystemModelParams (bias 显式置 0)。"""
     return (
         SystemModelParams()
@@ -297,6 +495,7 @@ def make_params(eta: float = 0.0, sv_noise_var: float = 0.0,
         .set_parameter("gain_err_std", float(gain_err_std))
         .set_parameter("phase_err_std_deg", float(phase_err_std_deg))
         .set_parameter("shared_array_mismatch", bool(shared_array_mismatch))
+        .set_parameter("spacing_mode", str(spacing_mode))
     )
 
 
@@ -332,6 +531,7 @@ def params_for(scenario: str, value: float) -> SystemModelParams:
     return make_params(
         **kwargs,
         shared_array_mismatch=bool(cfg.get("shared_array_mismatch", False)),
+        spacing_mode=str(cfg.get("spacing_mode", "scaled")),
     )
 
 
@@ -704,10 +904,18 @@ def plot_curve_figures(json_paths, out_dir: Path, metrics=("deg", "ref"),
                          f"{phase_scale * u:.0f}°)" for u in levels],
                         fontsize=8)
                 ax.set_ylabel(ylabel)
-                scenario_title = {"gain_phase": "combined gain + phase"}.get(
-                    scenario, f"{scenario} mismatch")
+                scenario_title = {
+                    "gain_phase": "combined gain + phase",
+                    "spacing_pos": "element position mismatch (no m-scaling)",
+                }.get(scenario, f"{scenario} mismatch")
+                cfg_meta = payload.get("config", {})
+                loss_name = cfg_meta.get("loss", "rmspe")
+                loss_str = (
+                    f" | loss: {loss_name} (beta={cfg_meta.get('loss_beta', 0.0):g})"
+                    if loss_name != "rmspe" else ""
+                )
                 ax.set_title(f"Fig. 9 reproduction - {scenario_title}\n"
-                             f"arch: {payload.get('config', {}).get('arch', 'base')} | "
+                             f"arch: {cfg_meta.get('arch', 'base')}{loss_str} | "
                              f"train protocol: {payload.get('train_levels', '?')} | {note}",
                              fontsize=11)
                 ax.legend(fontsize=9)
@@ -827,11 +1035,14 @@ def load_or_create_test(scenario: str, value: float, samples: int, force: bool =
 # ------------------------------------------------------------------------------
 def train_one(scenario: str, value: float, train_ds, epochs: int, batch_size: int,
               out_dir: Path, smoke: bool = False, arch: str = "base",
-              seed: int = INIT_SEED):
-    cfg = SCENARIOS[scenario]
+              seed: int = INIT_SEED, loss: str = "rmspe", beta: float = 0.0,
+              val_metric: str = "total", force_train: bool = False,
+              scheduler: str = "step", sched_step: int = SCHED_STEP,
+              sched_gamma: float = SCHED_GAMMA, min_lr: float = DEFAULT_MIN_LR,
+              hold_epochs: int = 0):
     params = params_for(scenario, value)
     # 两臂必须从同一初始权重出发: 见 INIT_SEED 的注释. 只在这里设一次种子,
-    # 后面的 optimizer/DataLoader 都从这条随机流里取, 于是两臂的训练轨迹只差拓扑.
+    # 后面的 optimizer/DataLoader 都从这条随机流里取, 于是两臂的训练轨迹只差拓扑/损失.
     set_unified_seed(seed)
     model_config = (
         ModelGenerator()
@@ -840,15 +1051,16 @@ def train_one(scenario: str, value: float, train_ds, epochs: int, batch_size: in
         .set_tau(TAU_LAGS)
         .set_model(params)
     )
-    # 权重名带结构臂后缀 (决策 #7): 旧 tag 不含结构, 两条臂会互相覆盖.
-    # 种子也进名字: 多种子实验会各训一遍, 名字里不带种子就会让第二次跑直接跳过训练
-    # (train_one 对已存在的 ckpt 是跳过, 不是覆盖).
-    # smoke 再加一层后缀: 冒烟写出的 3-epoch 权重若和正式跑同名, 后面的全量训练
-    # 会把它当成"已训练好"而复用.
-    tag = f"{scenario}_{cfg['sweep_param']}={value}".replace(".", "p")
-    tag = f"{tag}_{arch}_s{seed}" + ("_smoke" if smoke else "")
+    # 权重名规则见 checkpoint_tag(): rmspe+默认调度维持旧名兼容历史缓存;
+    # 子空间损失/非默认调度自动带后缀彻底防串用.
+    tag = checkpoint_tag(
+        scenario, value, arch=arch, seed=seed, loss=loss, beta=beta,
+        epochs=epochs, val_metric=val_metric, smoke=smoke,
+        scheduler=scheduler, sched_step=sched_step, sched_gamma=sched_gamma,
+        min_lr=min_lr, hold_epochs=hold_epochs,
+    )
     ckpt = out_dir / f"{tag}.pt"
-    if ckpt.exists() and not smoke:
+    if ckpt.exists() and not smoke and not force_train:
         print(f"[model] 权重已存在, 跳过训练: {ckpt.name}")
         return ckpt
 
@@ -871,8 +1083,14 @@ def train_one(scenario: str, value: float, train_ds, epochs: int, batch_size: in
         .set_model(model=model_config)
         .set_optimizer(optimizer="Adam", learning_rate=LR, weight_decay=WEIGHT_DECAY)
         .set_training_dataset(train_only)
-        .set_schedular(step_size=SCHED_STEP, gamma=SCHED_GAMMA)
-        .set_criterion()
+        .set_schedular(
+            step_size=sched_step,
+            gamma=sched_gamma,
+            scheduler_type=scheduler,
+            eta_min=min_lr,
+            hold_epochs=hold_epochs,
+        )
+        .set_criterion(loss_name=loss, beta=beta, val_metric=val_metric)
     )
     # 让训练循环用我们切出来的验证集
     # batch 与训练集保持一致: 验证 loss 按样本数归一化(src/evaluation.py:117-118),
@@ -973,18 +1191,22 @@ def eval_on_test(scenario: str, value: float, model_test_ds, generic_test_ds,
     # 现在改为外层走 batch, 一次前向喂给全部算法. subnet_batch=1 时算法调用与旧写法逐字相同,
     # 数值逐位一致; subnet_batch>1 时走 src.models 的批量化 root_music/esprit.
     sub_agg = {a: {"ref": 0.0, "deg": 0.0, "fixed": 0.0} for a in algorithms}
+    sub_deg_errors: dict[str, list[float]] = {a: [] for a in algorithms}
+    sub_rmus_mags: list[np.ndarray] = []
     sub_fail = {a: 0 for a in algorithms}
     n_scored = 0
     n_done = 0
 
     def _score(algo: str, preds, M: int, gt) -> None:
-        """累计一个样本 (或一对 (样本, 算法)) 的三套 RMSPE 与失败计数."""
+        """累计一个样本 (或一对 (样本, 算法)) 的三套 RMSPE、逐样本度误差与失败计数."""
         preds = as_pred_array(preds)
         if preds.size < M:
             sub_fail[algo] += 1
         agg = sub_agg[algo]
         agg["ref"] += rmspe_reference(preds, gt)
-        agg["deg"] += rmspe_degrees(preds, gt)
+        deg = rmspe_degrees(preds, gt)
+        agg["deg"] += deg
+        sub_deg_errors[algo].append(deg)
         agg["fixed"] += rmspe_degrees_fixed(preds, gt)
 
     with torch.no_grad():
@@ -1015,6 +1237,7 @@ def eval_on_test(scenario: str, value: float, model_test_ds, generic_test_ds,
                         preds, _roots, _all, _rang, M = rmus_classic.narrowband(
                             X=X, mode="SubspaceNet", model=model
                         )
+                        sub_rmus_mags.append(_selected_inside_root_mags(_roots, M))
                     _score(algo, preds, M, gt_b[0])
             else:
                 Rz = model(Xb)[-1]           # 一次前向, 供下面全部算法复用
@@ -1024,10 +1247,14 @@ def eval_on_test(scenario: str, value: float, model_test_ds, generic_test_ds,
                     for b in range(rows.shape[0]):
                         _score("esprit", rows[b], M_SOURCES, gt_b[b])
                 if "r-music" in algorithms:
-                    doa, _all, _roots = root_music_batched(Rz, M_SOURCES, Rz.shape[0])
+                    doa, _all, _roots, selected_roots = root_music_with_selected_roots(
+                        Rz, M_SOURCES, Rz.shape[0]
+                    )
                     rows = np.rad2deg(doa.detach().cpu().numpy())
+                    sel_mags = torch.abs(selected_roots).detach().cpu().numpy()
                     for b in range(rows.shape[0]):
                         _score("r-music", rows[b], M_SOURCES, gt_b[b])
+                        sub_rmus_mags.append(sel_mags[b])
                 if "music" in algorithms:
                     # `eig` (不是 eigh) 是为了与 `subspace_separation` 逐位对齐:
                     # src/methods.py:200-203 用 np.linalg.eig, 且相同 eigenvalue 差
@@ -1060,16 +1287,22 @@ def eval_on_test(scenario: str, value: float, model_test_ds, generic_test_ds,
                     _capture(Xb[off:off + 1], generic_test_ds[capture_sample][0],
                              DOAs[off], algo)
     for algo in algorithms:
-        results[f"SubNet+{algo}"] = dict(
+        entry = dict(
             rmspe_ref=sub_agg[algo]["ref"] / n_scored,
             rmspe_deg=sub_agg[algo]["deg"] / n_scored,
             rmspe_fixed=sub_agg[algo]["fixed"] / n_scored,
             fail_rate=sub_fail[algo] / n_scored,
+            **_error_stats(sub_deg_errors[algo]),
         )
+        if algo == "r-music":
+            entry.update(_root_mag_stats(sub_rmus_mags))
+        results[f"SubNet+{algo}"] = entry
 
     for algo in algorithms:
         # --- 传统经验协方差 (经典算法本身逐样本, 批不起来) ---
         agg = {"ref": 0.0, "deg": 0.0, "fixed": 0.0}
+        cls_deg_errors: list[float] = []
+        cls_rmus_mags: list[np.ndarray] = []
         n_fail, n_used_c = 0, 0
         for i, (X, DOA) in enumerate(generic_dl):
             if i >= n_eval:
@@ -1084,17 +1317,24 @@ def eval_on_test(scenario: str, value: float, model_test_ds, generic_test_ds,
                 preds, _roots, _all, _rang, M = rmus_classic.narrowband(
                     X=X, mode="sample"
                 )
+                cls_rmus_mags.append(_selected_inside_root_mags(_roots, M))
             preds = np.asarray(preds, dtype=float).ravel()
             if preds.size < M:
                 n_fail += 1
             agg["ref"] += rmspe_reference(preds, gt)
-            agg["deg"] += rmspe_degrees(preds, gt)
+            deg = rmspe_degrees(preds, gt)
+            agg["deg"] += deg
+            cls_deg_errors.append(deg)
             agg["fixed"] += rmspe_degrees_fixed(preds, gt)
             n_used_c += 1
-        results[algo] = dict(
+        entry = dict(
             rmspe_ref=agg["ref"] / n_used_c, rmspe_deg=agg["deg"] / n_used_c,
             rmspe_fixed=agg["fixed"] / n_used_c, fail_rate=n_fail / n_used_c,
+            **_error_stats(cls_deg_errors),
         )
+        if algo == "r-music":
+            entry.update(_root_mag_stats(cls_rmus_mags))
+        results[algo] = entry
     return results
 
 
@@ -1141,14 +1381,40 @@ def run(scenario: str, args):
     if arch not in ARCHS:
         raise ValueError(f"--arch 只能是 {sorted(ARCHS)}, 收到 {arch!r}")
     seed = int(getattr(args, "init_seed", INIT_SEED))
+    loss, beta, val_metric = resolve_loss_config(
+        loss=getattr(args, "loss", "rmspe"),
+        beta=getattr(args, "beta", None),
+        val_metric=getattr(args, "val_metric", "total"),
+    )
+    scheduler, sched_step, sched_gamma, min_lr, hold_epochs = resolve_scheduler_config(
+        scheduler=getattr(args, "scheduler", "step"),
+        sched_step=getattr(args, "sched_step", SCHED_STEP),
+        sched_gamma=getattr(args, "sched_gamma", SCHED_GAMMA),
+        min_lr=getattr(args, "min_lr", DEFAULT_MIN_LR),
+        hold_epochs=getattr(args, "hold_epochs", 0),
+        epochs=epochs,
+    )
+    force_train = bool(getattr(args, "force_train", False))
     matched = args.train_levels == "matched"
     print(f"[结构] arch={arch} -> {ARCHS[arch]} (初始化种子 {seed}, 两臂共用)")
+    print(f"[损失] loss={loss}, beta={beta:g}, val_metric={val_metric}"
+          + (" (force_train)" if force_train else ""))
+    if scheduler == "cosine":
+        if hold_epochs > 0:
+            print(f"[调度] scheduler=cosine (WSD), hold={hold_epochs} ep @ lr={LR:g} -> "
+                  f"cosine {epochs - hold_epochs} ep -> min_lr={min_lr:g}")
+        else:
+            print(f"[调度] scheduler=cosine, lr={LR:g} -> min_lr={min_lr:g} (T_max={epochs})")
+    else:
+        print(f"[调度] scheduler=step, lr={LR:g}, step_size={sched_step}, gamma={sched_gamma:g}")
     if matched:
         print(f"[协议] 逐点匹配: 网格上每个 {sweep} 各训练一个模型 (忠实复现 Fig.9)")
     else:
         fixed_at = args.train_at if args.train_at is not None else cfg["train_at"]
         print(f"[协议] 单一模型: 仅在 {level_label(scenario, fixed_at)} 训练, "
               f"在整个网格上评估 (鲁棒性消融)")
+    if cfg.get("spacing_mode", "scaled") != "scaled":
+        print(f"[间距] spacing_mode={cfg['spacing_mode']} (x_m = m*d + δ_m, δ_m ~ U(-η, η), 无 m 放大)")
     if any(params_for(scenario, v).phase_err_std_deg > 0.0 for v in grid):
         # 文档 §17.10: 相位里那条直线(截距+斜率)在 ULA 上等价于 DoA 平移, 不可辨识.
         # 规范之后 sigma_phi != 0 的数据会变, 而缓存文件名没跟着变(见 §17.4 的取舍),
@@ -1162,6 +1428,9 @@ def run(scenario: str, args):
     json_dir = DATA_ROOT / "simulations" / "results"
     made_figs: list = []
 
+    def _round4(val):
+        return round(float(val), 4) if np.isfinite(val) else None
+
     # 2) 生成数据 + 训练 + 逐水平评估
     rows = []
     for value in grid:
@@ -1170,6 +1439,9 @@ def run(scenario: str, args):
         ckpt = train_one(
             scenario, train_at, train_ds, epochs, batch_size, out_dir,
             smoke=args.smoke, arch=arch, seed=seed,
+            loss=loss, beta=beta, val_metric=val_metric, force_train=force_train,
+            scheduler=scheduler, sched_step=sched_step, sched_gamma=sched_gamma,
+            min_lr=min_lr, hold_epochs=hold_epochs,
         )
         model_test_ds, generic_test_ds = load_or_create_test(
             scenario, value, n_test, force=args.force_data
@@ -1188,6 +1460,8 @@ def run(scenario: str, args):
                "matched": bool(matched or train_at == value),
                "arch": arch,
                "model_type": ARCHS[arch],
+               "loss": loss,
+               "loss_beta": beta,
                "method_used": ckpt.name}
         # 组合/对角场景的横轴是虚拟量 u，把换算出来的物理配对一并记进结果行，
         # 这样 JSON 自描述 —— 以后翻数据不用回去查 pair_scale 才能复原 σ_g / σ_φ。
@@ -1196,12 +1470,29 @@ def run(scenario: str, args):
             row["gain_err_std"] = round(_pair[0], 6)
             row["phase_err_std_deg"] = round(_pair[1], 6)
         for k, v in res.items():
-            row[f"{k}_ref"] = round(v["rmspe_ref"], 4)
-            row[f"{k}_deg"] = round(v["rmspe_deg"], 4)
-            row[f"{k}_fail"] = round(v["fail_rate"], 4)
+            row[f"{k}_ref"] = _round4(v["rmspe_ref"])
+            row[f"{k}_deg"] = _round4(v["rmspe_deg"])
+            row[f"{k}_fail"] = _round4(v["fail_rate"])
+            row[f"{k}_med"] = _round4(v["med"])
+            row[f"{k}_p90"] = _round4(v["p90"])
+            row[f"{k}_p99"] = _round4(v["p99"])
+            row[f"{k}_tail5"] = _round4(v["tail5"])
+            row[f"{k}_trim95"] = _round4(v["trim95"])
+            if "zmag_med" in v:
+                row[f"{k}_zmag_mean"] = _round4(v["zmag_mean"])
+                row[f"{k}_zmag_med"] = _round4(v["zmag_med"])
+                row[f"{k}_zmag_p10"] = _round4(v["zmag_p10"])
+                row[f"{k}_zmag_weak_med"] = _round4(v["zmag_weak_med"])
         rows.append(row)
         print(f"  {level_label(scenario, value)} (train_at={train_at:g}): " + " | ".join(
-            f"{k}={v['rmspe_deg']:.3f}°" for k, v in res.items()))
+            f"{k}={v['rmspe_deg']:.3f} deg" for k, v in res.items()))
+        if "SubNet+r-music" in res:
+            rm = res["SubNet+r-music"]
+            print(
+                f"    [diag ] SubNet+r-music: med={rm['med']:.3f} | trim95={rm['trim95']:.3f} | "
+                f">5deg={rm['tail5']:.2f}% | p99={rm['p99']:.2f} | "
+                f"|z| med={rm['zmag_med']:.4f}, p10={rm['zmag_p10']:.4f}, weak_med={rm['zmag_weak_med']:.4f}"
+            )
 
         # 每个失配水平评估完立刻出「谱图 / 特征值分离图」(PNG)
         if args.capture:
@@ -1225,8 +1516,12 @@ def run(scenario: str, args):
             "batch_size": batch_size, "epochs": epochs, "lr": LR, "bias": BIAS,
             # 结构臂 (plan §3.4): 不写进 JSON 的话, 图例/表格只能回头猜这份结果是哪条臂.
             "arch": arch, "model_type": ARCHS[arch], "init_seed": seed,
+            "loss": loss, "loss_beta": beta, "val_metric": val_metric,
+            "scheduler": scheduler, "sched_step": sched_step,
+            "sched_gamma": sched_gamma, "min_lr": min_lr, "hold_epochs": hold_epochs,
             "sweep_param": cfg["sweep_param"],
             "shared_array_mismatch": bool(cfg.get("shared_array_mismatch", False)),
+            "spacing_mode": str(cfg.get("spacing_mode", "scaled")),
             # Γ 的相位规范方式(文档 §17.10): "ramp" = 去掉不可辨识的线性斜坡.
             # 写进 JSON 是为了以后能分辨"哪份结果是在加规范之前/之后跑出来的".
             "phase_gauge": PHASE_GAUGE},
@@ -1281,6 +1576,29 @@ def main():
     p.add_argument("--init_seed", type=int, default=INIT_SEED,
                    help="建模型之前的初始化种子 (默认 %(default)s). 两臂共用同一个种子, "
                         "权重名/JSON 都会带上它; 多种子实验改这里")
+    p.add_argument("--loss", choices=list(LOSS_CHOICES), default="rmspe",
+                   help="训练损失函数: rmspe=原始 RMSPELoss (默认, 保持旧缓存兼容); "
+                        "subspace_orth=RMSPE + beta*(1/NM)||U_n^H A||_F^2; "
+                        "subspace_proj=RMSPE + beta*(1/M)Tr(U_n^H P_A U_n)")
+    p.add_argument("--beta", type=float, default=None,
+                   help="子空间正交惩罚系数 beta (subspace_* 默认 0.1; "
+                        "rmspe 下不可传非零值, 传 0.0 给 subspace_* 可做等价对照)")
+    p.add_argument("--val_metric", choices=list(VAL_METRIC_CHOICES), default="total",
+                   help="验证集保存 best_model_wts 的选模口径: total=总损失 (默认); "
+                        "rmspe=仅按纯 RMSPELoss 选模")
+    p.add_argument("--scheduler", choices=list(SCHEDULER_CHOICES), default="step",
+                   help="学习率调度器: step=StepLR (默认, 保持历史兼容); "
+                        "cosine=CosineAnnealingLR(T_max=epochs, eta_min=--min_lr)")
+    p.add_argument("--min_lr", type=float, default=DEFAULT_MIN_LR,
+                   help="--scheduler cosine 时的最小学习率 eta_min (默认 %(default)g)")
+    p.add_argument("--hold_epochs", type=int, default=0,
+                   help="--scheduler cosine 时前 N 轮保持初始 lr 恒定再启动余弦衰减 (WSD, 默认 0)")
+    p.add_argument("--sched_step", type=int, default=SCHED_STEP,
+                   help="--scheduler step 时的衰减步长 step_size (默认 %(default)d)")
+    p.add_argument("--sched_gamma", type=float, default=SCHED_GAMMA,
+                   help="--scheduler step 时的衰减倍率 gamma (默认 %(default)g)")
+    p.add_argument("--force_train", action="store_true",
+                   help="忽略已存在的权重缓存, 强制重新训练并覆盖对应 ckpt")
     p.add_argument("--grid", type=str, default=None,
                    help="评估失配网格, 逗号分隔, 如 0.025,0.05,0.1,0.15")
     p.add_argument("--algorithms", nargs="+", default=["r-music", "esprit", "music"],
