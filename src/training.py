@@ -29,6 +29,7 @@ None
 """
 
 # Imports
+import math
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
@@ -221,42 +222,153 @@ class TrainingParams(object):
             )
         return self
 
-    def set_schedular(self, step_size: float, gamma: float):
+    def set_schedular(
+        self,
+        step_size: float = 80,
+        gamma: float = 0.2,
+        scheduler_type: str = "step",
+        eta_min: float = 1e-5,
+        hold_epochs: int = 0,
+    ):
         """
         Sets the scheduler for learning rate decay.
 
         Args:
         ----------
-        - step_size (float): Number of steps for learning rate decay iteration.
-        - gamma (float): Learning rate decay value.
+        - step_size (float): Number of steps for learning rate decay iteration (for ``"step"``).
+        - gamma (float): Learning rate decay value (for ``"step"``).
+        - scheduler_type (str): ``"step"`` (legacy StepLR default) or ``"cosine"`` (CosineAnnealingLR / WSD).
+        - eta_min (float): Minimum learning rate for ``"cosine"`` (default ``1e-5``).
+        - hold_epochs (int): For ``"cosine"``, number of initial epochs to hold constant ``lr``
+          before cosine decay begins (default ``0``, standard full-range cosine).
 
         Returns:
         ----------
         self
         """
-        # Number of steps for learning rate decay iteration
+        self.scheduler_type = scheduler_type
         self.step_size = step_size
-        # learning rate decay value
         self.gamma = gamma
-        # Assign schedular for learning rate decay
-        self.schedular = lr_scheduler.StepLR(
-            self.optimizer, step_size=step_size, gamma=gamma
-        )
+        self.eta_min = float(eta_min)
+        self.hold_epochs = int(hold_epochs)
+        if self.hold_epochs < 0:
+            raise ValueError(
+                f"TrainingParams.set_schedular: hold_epochs must be >= 0, got {hold_epochs}"
+            )
+        if scheduler_type == "step":
+            if self.hold_epochs != 0:
+                raise ValueError(
+                    f"TrainingParams.set_schedular: hold_epochs={hold_epochs} is only supported for 'cosine'"
+                )
+            if step_size <= 0:
+                raise ValueError(
+                    f"TrainingParams.set_schedular: step_size must be > 0, got {step_size}"
+                )
+            if gamma <= 0:
+                raise ValueError(
+                    f"TrainingParams.set_schedular: gamma must be > 0, got {gamma}"
+                )
+            self.schedular = lr_scheduler.StepLR(
+                self.optimizer, step_size=step_size, gamma=gamma
+            )
+        elif scheduler_type == "cosine":
+            epochs = getattr(self, "epochs", None)
+            if epochs is None or epochs <= 0:
+                raise ValueError(
+                    "TrainingParams.set_schedular: cosine scheduler requires set_epochs(>0) first"
+                )
+            if self.eta_min < 0.0:
+                raise ValueError(
+                    f"TrainingParams.set_schedular: eta_min must be >= 0, got {eta_min}"
+                )
+            if self.hold_epochs == 0:
+                self.schedular = lr_scheduler.CosineAnnealingLR(
+                    self.optimizer, T_max=int(epochs), eta_min=self.eta_min
+                )
+            else:
+                if self.hold_epochs >= int(epochs):
+                    raise ValueError(
+                        f"TrainingParams.set_schedular: hold_epochs ({self.hold_epochs}) "
+                        f"must be < epochs ({epochs})"
+                    )
+                base_lr = float(self.optimizer.param_groups[0]["lr"])
+                if base_lr <= 0.0:
+                    raise ValueError(
+                        f"TrainingParams.set_schedular: base lr must be > 0, got {base_lr}"
+                    )
+                min_ratio = self.eta_min / base_lr
+                hold = self.hold_epochs
+                decay_epochs = int(epochs) - hold
+
+                def _wsd_lambda(step: int) -> float:
+                    if step <= hold:
+                        return 1.0
+                    progress = min(1.0, float(step - hold) / float(decay_epochs))
+                    return min_ratio + (1.0 - min_ratio) * 0.5 * (
+                        1.0 + math.cos(math.pi * progress)
+                    )
+
+                self.schedular = lr_scheduler.LambdaLR(self.optimizer, lr_lambda=_wsd_lambda)
+        else:
+            raise ValueError(
+                f"TrainingParams.set_schedular: unsupported scheduler_type={scheduler_type!r}"
+            )
         return self
 
-    def set_criterion(self):
+    def set_criterion(
+        self,
+        loss_name: str = "rmspe",
+        beta: float = 0.0,
+        val_metric: str = "total",
+    ):
         """
         Sets the loss criterion for training.
+
+        Args
+        ----
+        - loss_name (str, optional): ``"rmspe"`` (legacy default), ``"subspace_orth"``,
+          or ``"subspace_proj"``.
+        - beta (float, optional): Auxiliary subspace orthogonality weight (must be 0.0 for
+          ``"rmspe"``).
+        - val_metric (str, optional): Validation selection metric for ``best_model_wts``:
+          ``"total"`` (default) or ``"rmspe"``.
 
         Returns
         -------
         self
         """
+        if val_metric not in ("total", "rmspe"):
+            raise ValueError(
+                f"TrainingParams.set_criterion: val_metric must be 'total' or 'rmspe', got {val_metric!r}"
+            )
+        self.loss_name = loss_name
+        self.loss_beta = float(beta)
+        self.val_metric = val_metric
         # Define loss criterion
         if self.model_type.startswith("DeepCNN"):
+            if loss_name != "rmspe":
+                raise ValueError(
+                    f"TrainingParams.set_criterion: loss_name={loss_name!r} is not supported for DeepCNN"
+                )
             self.criterion = nn.BCELoss()
-        else:
+        elif loss_name == "rmspe":
+            if self.loss_beta != 0.0:
+                raise ValueError(
+                    f"TrainingParams.set_criterion: loss_name='rmspe' requires beta == 0.0, got {beta}"
+                )
             self.criterion = RMSPELoss()
+        elif loss_name in ("subspace_orth", "subspace_proj"):
+            if not self.model_type.startswith("SubspaceNet"):
+                raise ValueError(
+                    f"TrainingParams.set_criterion: loss_name={loss_name!r} requires a SubspaceNet model, "
+                    f"got {self.model_type!r}"
+                )
+            mode = "orth" if loss_name == "subspace_orth" else "proj"
+            self.criterion = SubspaceRMSPELoss(beta=self.loss_beta, mode=mode)
+        else:
+            raise ValueError(
+                f"TrainingParams.set_criterion: unsupported loss_name={loss_name!r}"
+            )
         return self
 
     def set_training_dataset(self, train_dataset: list):
@@ -359,6 +471,10 @@ def train_model(training_params: TrainingParams, model_name: str, checkpoint_pat
     loss_train_list = []
     loss_valid_list = []
     min_valid_loss = np.inf
+    best_epoch = 0
+    best_model_wts = copy.deepcopy(model.state_dict())
+    uses_cov = getattr(training_params.criterion, "requires_covariance", False)
+    val_metric = getattr(training_params, "val_metric", "total")
     # Set initial time for start training
     since = time.time()
     print("\n---Start Training Stage ---\n")
@@ -366,6 +482,8 @@ def train_model(training_params: TrainingParams, model_name: str, checkpoint_pat
     for epoch in range(training_params.epochs):
         train_length = 0
         overall_train_loss = 0.0
+        overall_train_rmspe = 0.0
+        overall_train_sub = 0.0
         # Set model to train mode
         model.train()
         model = model.to(device)
@@ -377,14 +495,20 @@ def train_model(training_params: TrainingParams, model_name: str, checkpoint_pat
             DOA = Variable(DOA, requires_grad=True).to(device)
             # Get model output
             model_output = model(Rx)
+            Rz = None
             if training_params.model_type.startswith("SubspaceNet"):
                 # Default - SubSpaceNet
                 DOA_predictions = model_output[0]
+                Rz = model_output[-1]
             else:
                 # Deep Augmented MUSIC or DeepCNN
                 DOA_predictions = model_output
             # Compute training loss
-            if training_params.model_type.startswith("DeepCNN"):
+            if uses_cov:
+                train_loss, batch_rmspe, batch_sub = training_params.criterion(
+                    DOA_predictions, DOA, Rz, return_components=True
+                )
+            elif training_params.model_type.startswith("DeepCNN"):
                 train_loss = training_params.criterion(
                     DOA_predictions.float(), DOA.float()
                 )
@@ -400,7 +524,11 @@ def train_model(training_params: TrainingParams, model_name: str, checkpoint_pat
             # reset gradients
             model.zero_grad()
             # add batch loss to overall epoch loss
-            if training_params.model_type.startswith("DeepCNN"):
+            if uses_cov:
+                overall_train_loss += train_loss.item()
+                overall_train_rmspe += batch_rmspe.item()
+                overall_train_sub += batch_sub.item()
+            elif training_params.model_type.startswith("DeepCNN"):
                 # BCE is averaged
                 overall_train_loss += train_loss.item() * len(data[0])
             else:
@@ -412,19 +540,46 @@ def train_model(training_params: TrainingParams, model_name: str, checkpoint_pat
         # Update schedular
         training_params.schedular.step()
         # Calculate evaluation loss
-        valid_loss = evaluate_dnn_model(
-            model,
-            training_params.valid_dataset,
-            training_params.criterion,
-            model_type=training_params.model_type,
-        )
-        loss_valid_list.append(valid_loss)
-        # Report results
-        print(
-            "epoch : {}/{}, Train loss = {:.6f}, Validation loss = {:.6f}".format(
-                epoch + 1, training_params.epochs, overall_train_loss, valid_loss
+        if uses_cov:
+            val_total, val_rmspe, val_sub = evaluate_dnn_model(
+                model,
+                training_params.valid_dataset,
+                training_params.criterion,
+                model_type=training_params.model_type,
+                return_components=True,
             )
-        )
+            valid_loss = val_total if val_metric == "total" else val_rmspe
+            overall_train_rmspe = overall_train_rmspe / train_length
+            overall_train_sub = overall_train_sub / train_length
+            loss_valid_list.append(valid_loss)
+            print(
+                "epoch : {}/{}, Train total = {:.6f} (rmspe={:.6f}, sub={:.6f}), "
+                "Val total = {:.6f} (rmspe={:.6f}, sub={:.6f}) [select={}]".format(
+                    epoch + 1,
+                    training_params.epochs,
+                    overall_train_loss,
+                    overall_train_rmspe,
+                    overall_train_sub,
+                    val_total,
+                    val_rmspe,
+                    val_sub,
+                    val_metric,
+                )
+            )
+        else:
+            valid_loss = evaluate_dnn_model(
+                model,
+                training_params.valid_dataset,
+                training_params.criterion,
+                model_type=training_params.model_type,
+            )
+            loss_valid_list.append(valid_loss)
+            # Report results
+            print(
+                "epoch : {}/{}, Train loss = {:.6f}, Validation loss = {:.6f}".format(
+                    epoch + 1, training_params.epochs, overall_train_loss, valid_loss
+                )
+            )
         print("lr {}".format(training_params.optimizer.param_groups[0]["lr"]))
         # Save best model weights for early stoppings
         if min_valid_loss > valid_loss:

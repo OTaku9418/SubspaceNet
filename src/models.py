@@ -759,34 +759,8 @@ def find_roots_batched(coefficients: torch.Tensor):
     return torch.linalg.eigvals(companion)
 
 
-def root_music(Rz: torch.Tensor, M: int, batch_size: int):
-    """Implementation of the model-based Root-MUSIC algorithm, support Pytorch, intended for
-        MB-DL models. the model sets for nominal and ideal condition (Narrow-band, ULA, non-coherent)
-        as it accepts the surrogate covariance matrix.
-        it is equivalent tosrc.methods: RootMUSIC.narrowband() method.
-
-    Args:
-    -----
-        Rz (torch.Tensor): Focused covariance matrix
-        M (int): Number of sources
-        batch_size: the number of batches
-
-    Returns:
-    --------
-        doa_batches (torch.Tensor): The predicted doa, over all batches.
-        doa_all_batches (torch.Tensor): All doa predicted, given all roots, over all batches.
-        roots_to_return (torch.Tensor): The unsorted roots.
-
-    Note:
-    -----
-        This is a batched re-implementation of the original per-sample loop. The original code
-        iterated over the batch in Python (`for iter in range(batch_size)`) and launched an
-        independent set of kernels per sample, which made this function account for >90% of the
-        forward pass wall-clock time. All operations below are vectorized over the batch
-        dimension and give the same result up to floating-point round-off (measured max
-        |doa difference| < 1e-6 rad; run `verify_root_music_batch.py` to reproduce the check).
-    """
-
+def _root_music_core(Rz: torch.Tensor, M: int, batch_size: int = None):
+    """Shared batched Root-MUSIC implementation returning predictions and selected roots."""
     dist = 0.5
     f = 1
     # Extract eigenvalues and eigenvectors of every covariance in the batch at once.
@@ -842,7 +816,47 @@ def root_music(Rz: torch.Tensor, M: int, batch_size: int):
     # As in the original implementation, the roots returned are those of the last sample
     roots_to_return = roots_sorted[-1]
 
+    return doa_batches, doa_all_batches, roots_to_return, selected
+
+
+def root_music(Rz: torch.Tensor, M: int, batch_size: int):
+    """Implementation of the model-based Root-MUSIC algorithm, support Pytorch, intended for
+        MB-DL models. the model sets for nominal and ideal condition (Narrow-band, ULA, non-coherent)
+        as it accepts the surrogate covariance matrix.
+        it is equivalent tosrc.methods: RootMUSIC.narrowband() method.
+
+    Args:
+    -----
+        Rz (torch.Tensor): Focused covariance matrix
+        M (int): Number of sources
+        batch_size: the number of batches
+
+    Returns:
+    --------
+        doa_batches (torch.Tensor): The predicted doa, over all batches.
+        doa_all_batches (torch.Tensor): All doa predicted, given all roots, over all batches.
+        roots_to_return (torch.Tensor): The unsorted roots.
+
+    Note:
+    -----
+        This is a batched re-implementation of the original per-sample loop. The original code
+        iterated over the batch in Python (`for iter in range(batch_size)`) and launched an
+        independent set of kernels per sample, which made this function account for >90% of the
+        forward pass wall-clock time. All operations below are vectorized over the batch
+        dimension and give the same result up to floating-point round-off (measured max
+        |doa difference| < 1e-6 rad; run `verify_root_music_batch.py` to reproduce the check).
+    """
+    doa_batches, doa_all_batches, roots_to_return, _ = _root_music_core(Rz, M, batch_size)
     return doa_batches, doa_all_batches, roots_to_return
+
+
+def root_music_with_selected_roots(Rz: torch.Tensor, M: int, batch_size: int = None):
+    """Batched Root-MUSIC returning the M selected inside-circle complex roots per sample.
+
+    Produces outputs bit-identical to :func:`root_music` while also exposing ``selected_roots``
+    of shape ``[B, K]`` (``K = min(M, valid_per_sample)``) for pole-modulus diagnostics.
+    """
+    return _root_music_core(Rz, M, batch_size)
 
 
 def esprit(Rz: torch.Tensor, M: int, batch_size: int = None):

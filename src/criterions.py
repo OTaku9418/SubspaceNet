@@ -276,12 +276,192 @@ def MSPE(doa_predictions: np.ndarray, doa: np.ndarray):
     # Choose minimal error from all permutations
     return np.min(rmspe_list)
 
-def set_criterions(criterion_name:str):
+def nominal_ula_steering(
+    doa: torch.Tensor, num_sensors: int, dist: float = 0.5, freq: float = 1.0
+) -> torch.Tensor:
+    """Construct ideal (mismatch-free) narrowband ULA steering matrices A(theta).
+
+    Matches ``src/system_model.py:SystemModel.steering_vec(nominal=True)`` and the root phase
+    convention of ``src/models.py:root_music`` / ``esprit``::
+
+        [a(theta)]_k = exp(-j * 2 * pi * freq * dist * k * sin(theta)),  k = 0, ..., N - 1.
+
+    Phase is computed in float64 / complex128 so endfire angles (|theta| -> pi/2) preserve full
+    trigonometric precision before any downstream QR orthonormalization or cast.
+
+    Args:
+        doa (torch.Tensor): Ground-truth DoAs in radians, shape ``[B, M]``.
+        num_sensors (int): Number of ULA elements ``N``.
+        dist (float, optional): Nominal inter-element spacing in wavelengths. Defaults to ``0.5``.
+        freq (float, optional): Normalized narrowband frequency. Defaults to ``1.0``.
+
+    Returns:
+        torch.Tensor: Complex128 steering matrices of shape ``[B, N, M]``.
+    """
+    if doa.ndim != 2:
+        raise ValueError(f"nominal_ula_steering expects doa of shape [B, M], got {tuple(doa.shape)}")
+    sensor_idx = torch.arange(num_sensors, device=doa.device, dtype=torch.float64)
+    # Detach ground-truth angles: upstream training.py wraps DOA in Variable(..., requires_grad=True),
+    # and differentiating through trig/QR with respect to fixed labels is wasted work and numerically fragile.
+    doa_const = doa.detach().to(torch.float64)
+    phase = (
+        -2.0
+        * np.pi
+        * float(freq)
+        * float(dist)
+        * sensor_idx.view(1, num_sensors, 1)
+        * torch.sin(doa_const).unsqueeze(1)
+    )
+    return torch.complex(torch.cos(phase), torch.sin(phase))
+
+
+def _orthonormalize_columns(A: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """Batched Modified Gram-Schmidt with re-orthogonalization (MGS2) on ``[B, N, M]``.
+
+    Replaces ``torch.linalg.qr`` for small-M steering matrices so CUDA avoids cuSOLVER's
+    batched tiny-matrix launch bottleneck while preserving full complex128 orthogonality
+    (``||Q^H Q - I|| < 1e-14`` and ``||Q Q^H - Q_qr Q_qr^H|| < 1e-14`` even at endfire).
+    """
+    m = A.shape[-1]
+    cols = []
+    for j in range(m):
+        v = A[:, :, j]
+        # Two passes (DGKS) preserve machine-precision orthogonality for nearly collinear columns.
+        for _ in range(2):
+            for q in cols:
+                coeff = (q.conj() * v).sum(dim=-1, keepdim=True)
+                v = v - coeff * q
+        norm = torch.sqrt((v.real.square() + v.imag.square()).sum(dim=-1, keepdim=True))
+        cols.append(v / torch.clamp(norm, min=eps))
+    return torch.stack(cols, dim=-1)
+
+
+class SubspaceOrthogonalLoss(nn.Module):
+    """Auxiliary subspace orthogonality penalty on the surrogate covariance Rz.
+
+    Penalizes leakage of the true nominal steering manifold ``A(theta_true)`` into the estimated
+    noise subspace ``U_n`` of ``Rz``, pulling the signal roots toward the unit circle (|z| -> 1)
+    and sharpening downstream MUSIC peaks.
+
+    Two normalized modes are supported (both bounded in ``[0, 1]`` per sample and summed over the
+    batch to stay scale-consistent with :class:`RMSPELoss`):
+
+    * ``"orth"``: ``(1 / (N * M)) * ||U_n^H A(theta)||_F^2 = 1 - ||U_s^H A(theta)||_F^2 / (N * M)``
+      Directly equals the mean MUSIC denominator at the true DoAs; needs no matrix inverse.
+    * ``"proj"``: ``(1 / M) * Tr(U_n^H P_A U_n) = 1 - ||U_s^H Q_A||_F^2 / M``,
+      where ``Q_A`` is obtained via float64/complex128 reduced QR of ``A(theta)`` (more stable
+      than explicit ``(A^H A)^{-1}`` near endfire) and weights all M signal directions equally.
+
+    Using the complementary signal subspace ``U_s`` (the ``M`` dominant eigenvectors) is
+    mathematically identical to the ``U_n`` form because ``U_s U_s^H + U_n U_n^H = I_N``, while
+    keeping ``dL/dU_n == 0`` identically so ``torch.linalg.eigh`` backward avoids ``1/(lambda_i-lambda_j)``
+    amplification across the ``N - M`` nearly degenerate noise-floor eigenvalues.
+    """
+
+    def __init__(self, mode: str = "orth", dist: float = 0.5, freq: float = 1.0):
+        super(SubspaceOrthogonalLoss, self).__init__()
+        if mode not in ("orth", "proj"):
+            raise ValueError(f"SubspaceOrthogonalLoss: mode must be 'orth' or 'proj', got {mode!r}")
+        self.mode = mode
+        self.dist = float(dist)
+        self.freq = float(freq)
+
+    def forward(self, Rz: torch.Tensor, doa: torch.Tensor) -> torch.Tensor:
+        if Rz.ndim != 3 or Rz.shape[-1] != Rz.shape[-2]:
+            raise ValueError(f"SubspaceOrthogonalLoss expects Rz of shape [B, N, N], got {tuple(Rz.shape)}")
+        if doa.ndim != 2 or doa.shape[0] != Rz.shape[0]:
+            raise ValueError(
+                f"SubspaceOrthogonalLoss expects doa of shape [B, M] matching Rz batch {Rz.shape[0]}, "
+                f"got {tuple(doa.shape)}"
+            )
+        num_sensors = Rz.shape[-1]
+        num_sources = doa.shape[-1]
+        if num_sources <= 0 or num_sources >= num_sensors:
+            raise ValueError(
+                f"SubspaceOrthogonalLoss requires 0 < M < N, got M={num_sources}, N={num_sensors}"
+            )
+        target_device = trainable_device(self, Rz)
+        Rz_dev = Rz.to(target_device)
+        doa_dev = doa.to(target_device)
+
+        # eigh returns real eigenvalues in ascending order -> last M eigenvectors span U_s.
+        _, eigenvectors = torch.linalg.eigh(Rz_dev)
+        Us = eigenvectors[:, :, -num_sources:]  # [B, N, M]
+
+        A128 = nominal_ula_steering(
+            doa_dev, num_sensors=num_sensors, dist=self.dist, freq=self.freq
+        )
+        if self.mode == "orth":
+            basis = A128.to(device=target_device, dtype=Rz_dev.dtype)
+            denom = float(num_sensors * num_sources)
+        else:
+            Q_A = _orthonormalize_columns(A128)
+            basis = Q_A.to(device=target_device, dtype=Rz_dev.dtype)
+            denom = float(num_sources)
+
+        proj = torch.matmul(Us.conj().transpose(-2, -1), basis)  # [B, M, M]
+        sig_energy = (proj.real.square() + proj.imag.square()).sum(dim=(-2, -1))  # [B]
+        per_sample = torch.clamp(1.0 - sig_energy / denom, min=0.0)
+        return per_sample.sum()
+
+
+class SubspaceRMSPELoss(nn.Module):
+    """Joint RMSPE + subspace orthogonality loss for SubspaceNet training.
+
+    Computes ``L_total = L_RMSPE(doa_pred, doa) + beta * L_sub(Rz, doa)``, where both terms are
+    summed over the batch dimension (matching :class:`RMSPELoss` and ``src/training.py``).
+
+    When ``beta == 0.0``, the forward value and gradient are bit-identical to :class:`RMSPELoss`
+    (the auxiliary term is only evaluated under ``torch.no_grad()`` when ``return_components=True``).
+    """
+
+    requires_covariance = True
+
+    def __init__(
+        self,
+        beta: float = 0.1,
+        mode: str = "orth",
+        dist: float = 0.5,
+        freq: float = 1.0,
+    ):
+        super(SubspaceRMSPELoss, self).__init__()
+        if beta < 0.0:
+            raise ValueError(f"SubspaceRMSPELoss requires beta >= 0, got {beta}")
+        self.beta = float(beta)
+        self.mode = mode
+        self.rmspe = RMSPELoss()
+        self.subspace = SubspaceOrthogonalLoss(mode=mode, dist=dist, freq=freq)
+
+    def forward(
+        self,
+        doa_predictions: torch.Tensor,
+        doa: torch.Tensor,
+        Rz: torch.Tensor = None,
+        return_components: bool = False,
+    ):
+        if Rz is None:
+            raise ValueError("SubspaceRMSPELoss.forward requires surrogate covariance Rz")
+        rmspe_loss = self.rmspe(doa_predictions, doa)
+        if self.beta == 0.0:
+            if return_components:
+                with torch.no_grad():
+                    sub_loss = self.subspace(Rz, doa)
+                return rmspe_loss, rmspe_loss, sub_loss
+            return rmspe_loss
+        sub_loss = self.subspace(Rz, doa)
+        total_loss = rmspe_loss + self.beta * sub_loss
+        if return_components:
+            return total_loss, rmspe_loss, sub_loss
+        return total_loss
+
+
+def set_criterions(criterion_name:str, beta: float = 0.1):
     """
     Set the loss criteria based on the criterion name.
 
     Parameters:
         criterion_name (str): Name of the criterion.
+        beta (float, optional): Weight for subspace orthogonality loss when applicable.
 
     Returns:
         criterion (nn.Module): Loss criterion for model evaluation.
@@ -296,6 +476,12 @@ def set_criterions(criterion_name:str):
     elif criterion_name.startswith("mse"):
         criterion = MSPELoss()
         subspace_criterion = MSPE
+    elif criterion_name == "subspace_orth":
+        criterion = SubspaceRMSPELoss(beta=beta, mode="orth")
+        subspace_criterion = RMSPE
+    elif criterion_name == "subspace_proj":
+        criterion = SubspaceRMSPELoss(beta=beta, mode="proj")
+        subspace_criterion = RMSPE
     else:
         raise Exception(f"criterions.set_criterions: Criterion {criterion_name} is not defined")
     print(f"Loss measure = {criterion_name}")

@@ -46,6 +46,7 @@ def evaluate_dnn_model(
     plot_spec: bool = False,
     figures: dict = None,
     model_type: str = "SubspaceNet",
+    return_components: bool = False,
 ):
     """
     Evaluate the DNN model on a given dataset.
@@ -57,9 +58,12 @@ def evaluate_dnn_model(
         plot_spec (bool, optional): Whether to plot the spectrum for SubspaceNet model. Defaults to False.
         figures (dict, optional): Dictionary containing figure objects for plotting. Defaults to None.
         model_type (str, optional): The type of the model. Defaults to "SubspaceNet".
+        return_components (bool, optional): When True and ``criterion`` supports covariance-based
+            decomposition, return ``(overall_loss, overall_rmspe, overall_sub)``. Defaults to False.
 
     Returns:
-        float: The overall evaluation loss.
+        float or tuple: The overall evaluation loss, or ``(total, rmspe, sub)`` when
+            ``return_components=True``.
 
     Raises:
         Exception: If the loss criterion is not defined for the specified model type.
@@ -68,7 +72,10 @@ def evaluate_dnn_model(
 
     # Initialize values
     overall_loss = 0.0
+    overall_rmspe = 0.0
+    overall_sub = 0.0
     test_length = 0
+    uses_cov = getattr(criterion, "requires_covariance", False)
     # Set model to eval mode
     model.eval()
     # Gradients calculation isn't required for evaluation
@@ -81,6 +88,7 @@ def evaluate_dnn_model(
             DOA = DOA.to(device)
             # Get model output
             model_output = model(X)
+            Rz = None
             if model_type.startswith("DA-MUSIC"):
                 # Deep Augmented MUSIC
                 DOA_predictions = model_output
@@ -104,18 +112,30 @@ def evaluate_dnn_model(
             elif model_type.startswith("SubspaceNet"):
                 # Default - SubSpaceNet
                 DOA_predictions = model_output[0]
+                Rz = model_output[-1]
             else:
                 raise Exception(
                     f"evaluate_dnn_model: Model type {model_type} is not defined"
                 )
             # Compute prediction loss
-            if model_type.startswith("DeepCNN") and isinstance(criterion, RMSPELoss):
-                eval_loss = criterion(DOA_predictions.float(), DOA.float())
+            if uses_cov:
+                eval_loss, eval_rmspe, eval_sub = criterion(
+                    DOA_predictions, DOA, Rz, return_components=True
+                )
+                overall_loss += eval_loss.item()
+                overall_rmspe += eval_rmspe.item()
+                overall_sub += eval_sub.item()
             else:
-                eval_loss = criterion(DOA_predictions, DOA)
-            # add the batch evaluation loss to epoch loss
-            overall_loss += eval_loss.item()
+                if model_type.startswith("DeepCNN") and isinstance(criterion, RMSPELoss):
+                    eval_loss = criterion(DOA_predictions.float(), DOA.float())
+                else:
+                    eval_loss = criterion(DOA_predictions, DOA)
+                # add the batch evaluation loss to epoch loss
+                overall_loss += eval_loss.item()
         overall_loss = overall_loss / test_length
+        if return_components:
+            overall_rmspe = overall_rmspe / test_length
+            overall_sub = overall_sub / test_length
     # Plot spectrum for SubspaceNet model
     if plot_spec and model_type.startswith("SubspaceNet"):
         DOA_all = model_output[1]
@@ -127,6 +147,8 @@ def evaluate_dnn_model(
             algorithm="SubNet+R-MUSIC",
             figures=figures,
         )
+    if return_components:
+        return overall_loss, overall_rmspe, overall_sub
     return overall_loss
 
 

@@ -64,6 +64,7 @@ class SystemModelParams:
     gain_err_std = 0.0  # 通道增益误差的 1σ（线性比值, 0.05 = 5%）
     phase_err_std_deg = 0.0  # 通道相位误差的 1σ（度, 内部转弧度）
     shared_array_mismatch = False  # True: 位置/幅相每样本抽一次, 多信源共享
+    spacing_mode = "scaled"  # "scaled": (d+δ_m)*m (原论文/原代码); "additive": d*m+δ_m (无 m 放大)
 
     # --- 占位: 互耦矩阵 C（下一步的任务, 本次不实现） ---------------------------
     # mc_coeff = None  # 互耦矩阵首行（长度 N 的复向量）, 将来据此生成带状 Toeplitz C
@@ -145,11 +146,13 @@ def mismatch_suffix(params: "SystemModelParams") -> str:
     sigma_g = float(getattr(params, "gain_err_std", 0.0) or 0.0)
     sigma_phi = float(getattr(params, "phase_err_std_deg", 0.0) or 0.0)
     shared = bool(getattr(params, "shared_array_mismatch", False))
+    spacing_mode = str(getattr(params, "spacing_mode", "scaled") or "scaled")
+    pos_tag = "" if spacing_mode == "scaled" else f"_pos={spacing_mode}"
     if sigma_g == 0.0 and sigma_phi == 0.0 and not shared:
-        return ""
+        return pos_tag
     return (
         f"_sg={_num_tag(sigma_g)}_sphi={_num_tag(sigma_phi)}"
-        f"_share={1 if shared else 0}"
+        f"_share={1 if shared else 0}{pos_tag}"
     )
 
 
@@ -431,14 +434,27 @@ class SystemModel(object):
                 np.random.randn(self.params.N)
             )
             gamma_vec = self._draw_gamma() if gamma is None else np.asarray(gamma)
+        spacing_mode = str(getattr(self.params, "spacing_mode", "scaled") or "scaled")
+        if spacing_mode == "scaled":
+            effective_pos = (
+                uniform_bias + mis_distance + self.dist[self.params.signal_type]
+            ) * self.array
+        elif spacing_mode == "additive":
+            effective_pos = (
+                uniform_bias + self.dist[self.params.signal_type]
+            ) * self.array + mis_distance
+        else:
+            raise ValueError(
+                f"SystemModel.steering_vec: unknown spacing_mode={spacing_mode!r}; "
+                "expected 'scaled' or 'additive'"
+            )
         return (
             np.exp(
                 -2
                 * 1j
                 * np.pi
                 * f_sv[self.params.signal_type]
-                * (uniform_bias + mis_distance + self.dist[self.params.signal_type])
-                * self.array
+                * effective_pos
                 * np.sin(theta)
             )
             + mis_geometry_noise
