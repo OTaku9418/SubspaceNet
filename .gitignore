@@ -21,3 +21,11 @@ __pycache__/
 *.pyc
 # pytest 的缓存目录（tests/ 里的回归测试）
 .pytest_cache/
+# 本地杂项脚本与调研草稿（仅本机使用，不入库）
+tools/lit/
+tools/report/
+tools/README.md
+tools/analysis/plot_weekly_report.py
+tools/analysis/mismatch_bands.py
+ARRAY_MISMATCH_BANDS.md
+ARRAY_MISMATCH_PARAMS_LITERATURE.md
