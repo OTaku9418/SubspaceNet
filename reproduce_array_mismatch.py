@@ -167,6 +167,15 @@ SCENARIOS = {
         "shared_array_mismatch": False,
         "spacing_mode": "additive",
     },
+    # 场景 1c: 独立阵元位置失配 (无 m 放大 + 物理共享阵列: 每样本抽一次 δ_m, 多信源共享)
+    "spacing_pos_shared": {
+        "sweep_param": "eta",
+        "grid": [0.0, 0.005, 0.0125, 0.025, 0.05, 0.075, 0.10, 0.15],
+        "train_at": 0.10,
+        "folder": "array_mismatch_spacing_pos_shared",
+        "shared_array_mismatch": True,
+        "spacing_mode": "additive",
+    },
     # 场景 2: 导向矢量加噪
     "sv_noise": {
         "sweep_param": "sv_noise_var",
@@ -907,6 +916,7 @@ def plot_curve_figures(json_paths, out_dir: Path, metrics=("deg", "ref"),
                 scenario_title = {
                     "gain_phase": "combined gain + phase",
                     "spacing_pos": "element position mismatch (no m-scaling)",
+                    "spacing_pos_shared": "element position mismatch (no m-scaling, shared array)",
                 }.get(scenario, f"{scenario} mismatch")
                 cfg_meta = payload.get("config", {})
                 loss_name = cfg_meta.get("loss", "rmspe")

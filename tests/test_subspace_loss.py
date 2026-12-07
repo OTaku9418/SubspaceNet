@@ -483,5 +483,17 @@ def test_spacing_mode_additive_vs_scaled():
         == "spacing_pos_eta=0p05_base_s1234_subspace_proj_b0p25_ep80"
     )
 
+    # spacing_pos_shared (shared_array_mismatch=True + additive) 完整隔离
+    p_shared = ram.params_for("spacing_pos_shared", 0.10)
+    assert p_shared.spacing_mode == "additive"
+    assert p_shared.shared_array_mismatch is True
+    assert mismatch_suffix(p_shared) == "_sg=0p0_sphi=0p0_share=1_pos=additive"
+    assert ram.datasets_dir("spacing_pos_shared") != ram.datasets_dir("spacing_pos")
+    assert (
+        ram.checkpoint_tag("spacing_pos_shared", 0.10, "base", 1234)
+        == "spacing_pos_shared_eta=0p1_base_s1234"
+    )
+
+
 
 
