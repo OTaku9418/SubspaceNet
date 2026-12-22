@@ -86,3 +86,14 @@ is furnished to do so, subject to the following conditions:
    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
    OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+
+------------------------------------------------------------------------
+UPSTREAM NOTICE
+
+This repository is a fork of ShlezingerLab/SubspaceNet (https://github.com/ShlezingerLab/SubspaceNet).
+The original upstream code remains copyright its original authors and is
+licensed under the original License.
+
+All modifications, additions, and original contributions made in this
+fork are licensed under MITNC-1.0 above.
