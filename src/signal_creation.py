@@ -130,6 +130,7 @@ class Samples(SystemModel):
         noise_variance: float = 1,
         signal_mean: float = 0,
         signal_variance: float = 1,
+        mismatch_state=None,
     ):
         """Creates samples based on the specified mode and parameters.
 
@@ -139,6 +140,8 @@ class Samples(SystemModel):
             noise_variance (float, optional): Variance of the noise. Defaults to 1.
             signal_mean (float, optional): Mean of the signal. Defaults to 0.
             signal_variance (float, optional): Variance of the signal. Defaults to 1.
+            mismatch_state (ArrayMismatchState, optional): Optional fixed array-level
+                mismatch state shared across multiple samples from the same physical array.
 
         Returns:
         --------
@@ -156,7 +159,10 @@ class Samples(SystemModel):
         # --- 阵列失配的抽样位置 -------------------------------------------------
         # 必须放在 signal/noise **之后**: 这样同一 seed 下, 打开通道幅相误差的 run
         # 与 σ=0 的 run 共享同一段信号与噪声, 两条曲线的差异只来自 Γ 本身.
-        if bool(self.params.shared_array_mismatch):
+        if mismatch_state is not None:
+            # 外部显式传入同一物理阵列的固定失配状态 (grouped multi-array calibration)
+            gamma = None
+        elif bool(self.params.shared_array_mismatch):
             # Step B: 位置 + 幅相都是"阵列级"量, 每样本抽一次, 所有信源共用
             mismatch_state = self._draw_mismatch_state()
             gamma = None

@@ -18,6 +18,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -227,6 +228,33 @@ def plot_gain_phase(
     print(f"[md  ] saved -> {md_path}")
 
 
+def _apply_log_yaxis(ax, y_min: float, y_max: float) -> None:
+    """Apply clean logarithmic y-axis with human-readable decimal ticks."""
+    ax.set_yscale("log")
+    lo = max(y_min * 0.72, 1e-4)
+    hi = y_max * 1.28
+    ax.set_ylim(lo, hi)
+
+    # Choose clean 1-2-5 ticks inside [lo, hi]
+    cand = []
+    for exp in range(-3, 4):
+        base = 10.0 ** exp
+        for mult in (1.0, 2.0, 5.0):
+            v = mult * base
+            if lo * 0.999 <= v <= hi * 1.001:
+                cand.append(v)
+    if len(cand) >= 3:
+        ax.yaxis.set_major_locator(FixedLocator(cand))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    else:
+        ax.yaxis.set_major_locator(LogLocator(base=10.0))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.grid(True, which="major", alpha=0.35)
+    ax.grid(True, which="minor", axis="y", alpha=0.14, linestyle=":")
+
+
 def plot_spacing_pos_shared(
     rmspe_json: str,
     proj_json: str,
@@ -234,6 +262,7 @@ def plot_spacing_pos_shared(
     sbac_iter_json: str,
     sbac_nodil_json: str,
     out_prefix: Path,
+    logy: bool = False,
 ):
     sweep = "eta"
     rmspe = _agg_subnet_seeds([rmspe_json], sweep)
@@ -270,8 +299,15 @@ def plot_spacing_pos_shared(
                     label="SBAC Type III (iter+nodil)")
             ax.set_title(title, fontweight="bold")
             ax.set_xlabel("Sensor position mismatch eta [lambda]")
+            if logy:
+                ys_all = np.concatenate([
+                    proj[cl_k], rmspe[sn_k], proj[sn_k],
+                    sb_fix[sb_k], sb_it[sb_k], sb_nd[sb_k],
+                ])
+                pos = ys_all[ys_all > 0]
+                _apply_log_yaxis(ax, float(pos.min()), float(pos.max()))
             if idx == 0:
-                ax.legend(fontsize=7.9, loc="upper left")
+                ax.legend(fontsize=7.9, loc="lower right" if logy else "upper left")
 
         # Panel 6: Downstream algorithms (+MUSIC / +ESPRIT) + pole modulus |z|
         ax = axes_flat[5]
@@ -283,10 +319,18 @@ def plot_spacing_pos_shared(
         ax.plot(xs, proj["SubNet+esprit_deg"], "^-", color="tab:blue", lw=2.0, ms=5.5, label="SubNet+ESPRIT (proj+WSD)")
         ax.set_title("Downstream Subspace Methods [deg]", fontweight="bold")
         ax.set_xlabel("Sensor position mismatch eta [lambda]")
-        ax.legend(fontsize=7.6, loc="upper left")
+        if logy:
+            ys_ds = np.concatenate([
+                proj["music_deg"], rmspe["SubNet+music_deg"], proj["SubNet+music_deg"],
+                proj["esprit_deg"], rmspe["SubNet+esprit_deg"], proj["SubNet+esprit_deg"],
+            ])
+            pos_ds = ys_ds[ys_ds > 0]
+            _apply_log_yaxis(ax, float(pos_ds.min()), float(pos_ds.max()))
+        ax.legend(fontsize=7.6, loc="lower right" if logy else "upper left")
 
+        scale_tag = " [Log Y-Axis]" if logy else ""
         fig.suptitle(
-            "Sensor Position Mismatch (additive, shared_array_mismatch=True, N=8, M=2, T=100, 5000 MC/pt):\n"
+            f"Sensor Position Mismatch (additive, shared_array_mismatch=True, N=8, M=2, T=100, 5000 MC/pt){scale_tag}:\n"
             "SubspaceNet (rmspe vs subspace_proj+WSD, 80ep s1234) vs SBAC Type III (Liu & Zhou 2013)",
             fontsize=12.5, fontweight="bold",
         )
@@ -360,13 +404,15 @@ def main():
     p_sp.add_argument("--sbac_iter", required=True)
     p_sp.add_argument("--sbac_nodil", required=True)
     p_sp.add_argument("--out", default=str(FIG_DIR / "sbac_vs_subnet_spacing_pos_shared"))
+    p_sp.add_argument("--logy", action="store_true", help="Use logarithmic y-axis on all panels")
 
     args = p.parse_args()
     if args.cmd == "gain_phase":
         plot_gain_phase(args.rmspe, args.proj, args.sbac_raw, args.sbac_ramp, Path(args.out))
     else:
         plot_spacing_pos_shared(
-            args.rmspe, args.proj, args.sbac_fixed, args.sbac_iter, args.sbac_nodil, Path(args.out)
+            args.rmspe, args.proj, args.sbac_fixed, args.sbac_iter, args.sbac_nodil, Path(args.out),
+            logy=args.logy,
         )
 
 

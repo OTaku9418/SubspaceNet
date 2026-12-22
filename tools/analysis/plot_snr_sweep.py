@@ -20,6 +20,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 import numpy as np  # noqa: E402
 
 
@@ -42,12 +43,44 @@ def _arr(rows: list[dict], fn) -> np.ndarray:
     return np.asarray([float(fn(r)) for r in rows], dtype=float)
 
 
+def _apply_clean_log_yaxis(ax, y_min: float, y_max: float) -> None:
+    """Use logarithmic y-axis with plain decimal tick labels (no scientific notation)."""
+    ax.set_yscale("log")
+    lo = max(y_min * 0.80, 1e-4)
+    hi = y_max * 1.16
+    ax.set_ylim(lo, hi)
+
+    # Evenly spaced in log-space (>= 0.125 dex gap) and always preserves powers of 10
+    ratio = hi / lo
+    mults = (1.0, 1.5, 2.0, 3.0, 5.0, 7.0) if ratio <= 12.0 else (1.0, 2.0, 5.0)
+    cand = []
+    for exp in range(-3, 4):
+        base = 10.0 ** exp
+        for m in mults:
+            v = round(m * base, 10)
+            if lo * 0.999 <= v <= hi * 1.001:
+                cand.append(v)
+    cand = sorted(set(cand))
+    if len(cand) >= 3:
+        ax.yaxis.set_major_locator(FixedLocator(cand))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    else:
+        ax.yaxis.set_major_locator(LogLocator(base=10.0))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.grid(True, which="major", alpha=0.35)
+    ax.grid(True, which="minor", axis="y", alpha=0.14, linestyle=":")
+
+
 def generate_plots(
     subnet_json: str,
     sbac_fixed_json: str,
     sbac_nodil_json: str,
     cross_key: str,
     out_dir: Path,
+    diag_only: bool = False,
+    focus_best: bool = False,
 ):
     sn = _load(subnet_json)
     sb_fix = _load(sbac_fixed_json)
@@ -77,40 +110,42 @@ def generate_plots(
     y_sb_f = _arr(f_rows, lambda r: r["SBAC_rmspe_deg"])
     y_sb_n = _arr(n_rows, lambda r: r["SBAC_rmspe_deg"])
 
-    with plt.rc_context(RCP):
-        fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.6))
-        for ax, use_log in zip(axes, (False, True)):
-            ax.plot(snrs, y_cls, "s:", color="gray", lw=1.5, ms=5.5, label="Classic Root-MUSIC")
-            ax.plot(snrs, y_rm_m, "o-", color="tab:orange", lw=2.0, ms=6, label="SubNet rmspe (matched SNR)")
-            ax.plot(snrs, y_pr_m, "o-", color="tab:blue", lw=2.4, ms=6.5, label="SubNet proj+WSD (matched SNR)")
-            ax.plot(snrs, y_rm_c, "o--", color="tab:orange", lw=1.5, ms=5, alpha=0.75,
-                    label=f"SubNet rmspe (single @{train_snr_lbl})")
-            ax.plot(snrs, y_pr_c, "o--", color="tab:blue", lw=1.7, ms=5.5, alpha=0.80,
-                    label=f"SubNet proj+WSD (single @{train_snr_lbl})")
-            ax.plot(snrs, y_sb_f, "^-.", color="tab:red", lw=1.9, ms=6, label="SBAC Type III (fixed, paper)")
-            ax.plot(snrs, y_sb_n, "D-.", color="tab:green", lw=1.9, ms=5.5, label="SBAC Type III (iter+nodil)")
+    if not diag_only:
+        with plt.rc_context(RCP):
+            fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.6))
+            for ax, use_log in zip(axes, (False, True)):
+                ax.plot(snrs, y_cls, "s:", color="gray", lw=1.5, ms=5.5, label="Classic Root-MUSIC")
+                ax.plot(snrs, y_rm_m, "o-", color="tab:orange", lw=2.0, ms=6, label="SubNet rmspe (matched SNR)")
+                ax.plot(snrs, y_pr_m, "o-", color="tab:blue", lw=2.4, ms=6.5, label="SubNet proj+WSD (matched SNR)")
+                ax.plot(snrs, y_rm_c, "o--", color="tab:orange", lw=1.5, ms=5, alpha=0.75,
+                        label=f"SubNet rmspe (single @{train_snr_lbl})")
+                ax.plot(snrs, y_pr_c, "o--", color="tab:blue", lw=1.7, ms=5.5, alpha=0.80,
+                        label=f"SubNet proj+WSD (single @{train_snr_lbl})")
+                ax.plot(snrs, y_sb_f, "^-.", color="tab:red", lw=1.9, ms=6, label="SBAC Type III (fixed, paper)")
+                ax.plot(snrs, y_sb_n, "D-.", color="tab:green", lw=1.9, ms=5.5, label="SBAC Type III (iter+nodil)")
 
-            ax.set_xticks(snrs)
-            ax.set_xlabel("Actual Power SNR [dB]  (repo params.snr = SNR / 2)")
-            ax.set_ylabel("RMSPE Mean [deg]")
-            if use_log:
-                ax.set_yscale("log")
-                ax.set_title("SNR vs RMSPE Mean (Log Scale)", fontweight="bold")
-            else:
-                ax.set_title("SNR vs RMSPE Mean (Linear Scale)", fontweight="bold")
-            ax.legend(fontsize=8.3, loc="upper right")
+                ax.set_xticks(snrs)
+                ax.set_xlabel("Actual Power SNR [dB]  (repo params.snr = SNR / 2)")
+                ax.set_ylabel("RMSPE Mean [deg]")
+                if use_log:
+                    ys_all = np.concatenate([y_cls, y_rm_m, y_pr_m, y_rm_c, y_pr_c, y_sb_f, y_sb_n])
+                    _apply_clean_log_yaxis(ax, float(ys_all.min()), float(ys_all.max()))
+                    ax.set_title("SNR vs RMSPE Mean (Log Scale)", fontweight="bold")
+                else:
+                    ax.set_title("SNR vs RMSPE Mean (Linear Scale)", fontweight="bold")
+                ax.legend(fontsize=8.3, loc="upper right")
 
-        fig.suptitle(
-            f"SNR Sweep on spacing_pos_shared (eta={eta:g} lambda, additive, shared=True, N=8, M=2, T=100, 5000 MC/pt)\n"
-            f"SubspaceNet (rmspe vs subspace_proj+WSD, 80ep s1234) vs SBAC Type III (Liu & Zhou 2013)",
-            fontsize=11.8, fontweight="bold",
-        )
-        fig.tight_layout(rect=[0, 0, 1, 0.91])
-        out_dir.mkdir(parents=True, exist_ok=True)
-        p_main = out_dir / f"snr_sweep_main_spacing_pos_shared_{eta_tag}_{cross_key}.png"
-        fig.savefig(p_main)
-        plt.close(fig)
-        print(f"[plot] saved -> {p_main}")
+            fig.suptitle(
+                f"SNR Sweep on spacing_pos_shared (eta={eta:g} lambda, additive, shared=True, N=8, M=2, T=100, 5000 MC/pt)\n"
+                f"SubspaceNet (rmspe vs subspace_proj+WSD, 80ep s1234) vs SBAC Type III (Liu & Zhou 2013)",
+                fontsize=11.8, fontweight="bold",
+            )
+            fig.tight_layout(rect=[0, 0, 1, 0.91])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            p_main = out_dir / f"snr_sweep_main_spacing_pos_shared_{eta_tag}_{cross_key}.png"
+            fig.savefig(p_main)
+            plt.close(fig)
+            print(f"[plot] saved -> {p_main}")
 
     # --- Figure 2: 2x3 Full Diagnostics ---
     diag_specs = [
@@ -125,59 +160,81 @@ def generate_plots(
         axes_f = axes.ravel()
         for idx, (title, sn_k, sb_k, logy) in enumerate(diag_specs):
             ax = axes_f[idx]
-            ax.plot(snrs, _arr(m_rows, lambda r, k=sn_k: r["classic"]["r-music"][k]),
-                    "s:", color="gray", lw=1.4, ms=5, label="Classic Root-MUSIC")
-            ax.plot(snrs, _arr(m_rows, lambda r, k=sn_k: r["rmspe_matched"]["r-music"][k]),
-                    "o-", color="tab:orange", lw=1.9, ms=5.5, label="SubNet rmspe (matched)")
-            ax.plot(snrs, _arr(m_rows, lambda r, k=sn_k: r["proj_matched"]["r-music"][k]),
-                    "o-", color="tab:blue", lw=2.3, ms=6, label="SubNet proj+WSD (matched)")
-            ax.plot(snrs, _arr(c_rows, lambda r, k=sn_k: r["rmspe_cross"]["r-music"][k]),
-                    "o--", color="tab:orange", lw=1.4, ms=4.5, alpha=0.72,
-                    label=f"SubNet rmspe (@{train_snr_lbl})")
-            ax.plot(snrs, _arr(c_rows, lambda r, k=sn_k: r["proj_cross"]["r-music"][k]),
-                    "o--", color="tab:blue", lw=1.6, ms=5, alpha=0.78,
+            y_c = _arr(m_rows, lambda r, k=sn_k: r["classic"]["r-music"][k])
+            y_pm = _arr(m_rows, lambda r, k=sn_k: r["proj_matched"]["r-music"][k])
+            y_pc = _arr(c_rows, lambda r, k=sn_k: r["proj_cross"]["r-music"][k])
+            y_sn = _arr(n_rows, lambda r, k=sb_k: r[k])
+            plotted = [y_c, y_pm, y_pc, y_sn]
+
+            ax.plot(snrs, y_c, "s:", color="gray", lw=1.5, ms=5.2, label="Classic Root-MUSIC")
+            if not focus_best:
+                y_rm = _arr(m_rows, lambda r, k=sn_k: r["rmspe_matched"]["r-music"][k])
+                plotted.append(y_rm)
+                ax.plot(snrs, y_rm, "o-", color="tab:orange", lw=1.9, ms=5.5, label="SubNet rmspe (matched)")
+            ax.plot(snrs, y_pm, "o-", color="tab:blue", lw=2.3, ms=6.2, label="SubNet proj+WSD (matched)")
+            if not focus_best:
+                y_rc = _arr(c_rows, lambda r, k=sn_k: r["rmspe_cross"]["r-music"][k])
+                plotted.append(y_rc)
+                ax.plot(snrs, y_rc, "o--", color="tab:orange", lw=1.4, ms=4.5, alpha=0.72,
+                        label=f"SubNet rmspe (@{train_snr_lbl})")
+            ax.plot(snrs, y_pc, "o--", color="tab:blue", lw=1.8, ms=5.5, mfc="white", mew=1.6, alpha=0.90,
                     label=f"SubNet proj+WSD (@{train_snr_lbl})")
-            ax.plot(snrs, _arr(f_rows, lambda r, k=sb_k: r[k]),
-                    "^-.", color="tab:red", lw=1.7, ms=5.5, label="SBAC (fixed)")
-            ax.plot(snrs, _arr(n_rows, lambda r, k=sb_k: r[k]),
-                    "D-.", color="tab:green", lw=1.7, ms=5, label="SBAC (iter+nodil)")
+            if not focus_best:
+                y_sf = _arr(f_rows, lambda r, k=sb_k: r[k])
+                plotted.append(y_sf)
+                ax.plot(snrs, y_sf, "^-.", color="tab:red", lw=1.7, ms=5.5, label="SBAC (fixed)")
+            ax.plot(snrs, y_sn, "D-.", color="tab:green", lw=2.0, ms=5.5, label="SBAC (iter+nodil)")
+
             ax.set_xticks(snrs)
             ax.set_xlabel("Actual Power SNR [dB]")
             ax.set_title(title, fontweight="bold")
             if logy:
-                ax.set_yscale("log")
+                ys_p = np.concatenate(plotted)
+                pos = ys_p[ys_p > 0]
+                _apply_clean_log_yaxis(ax, float(pos.min()), float(pos.max()))
             if idx == 0:
-                ax.legend(fontsize=7.6, loc="upper right")
+                ax.legend(fontsize=8.3 if focus_best else 7.6, loc="upper right")
 
         # Panel 6: Downstream +ESPRIT and +MUSIC (Matched-SNR)
         ax = axes_f[5]
-        ax.plot(snrs, _arr(m_rows, lambda r: r["classic"]["esprit"]["deg"]),
-                "x:", color="gray", lw=1.3, ms=5, label="Classic ESPRIT")
-        ax.plot(snrs, _arr(m_rows, lambda r: r["rmspe_matched"]["esprit"]["deg"]),
-                "^--", color="tab:orange", lw=1.6, ms=5, label="SubNet+ESPRIT (rmspe)")
-        ax.plot(snrs, _arr(m_rows, lambda r: r["proj_matched"]["esprit"]["deg"]),
-                "^-", color="tab:blue", lw=2.1, ms=5.5, label="SubNet+ESPRIT (proj+WSD)")
-        ax.plot(snrs, _arr(m_rows, lambda r: r["classic"]["music"]["deg"]),
-                "s:", color="tab:olive", lw=1.3, ms=4.5, label="Classic MUSIC")
-        ax.plot(snrs, _arr(m_rows, lambda r: r["rmspe_matched"]["music"]["deg"]),
-                "o--", color="tab:pink", lw=1.6, ms=5, label="SubNet+MUSIC (rmspe)")
-        ax.plot(snrs, _arr(m_rows, lambda r: r["proj_matched"]["music"]["deg"]),
-                "o-", color="tab:green", lw=2.1, ms=5.5, label="SubNet+MUSIC (proj+WSD)")
+        y_ce = _arr(m_rows, lambda r: r["classic"]["esprit"]["deg"])
+        y_pe = _arr(m_rows, lambda r: r["proj_matched"]["esprit"]["deg"])
+        y_cm = _arr(m_rows, lambda r: r["classic"]["music"]["deg"])
+        y_pmu = _arr(m_rows, lambda r: r["proj_matched"]["music"]["deg"])
+        ds_plotted = [y_ce, y_pe, y_cm, y_pmu]
+
+        ax.plot(snrs, y_ce, "x:", color="gray", lw=1.4, ms=5.5, label="Classic ESPRIT")
+        if not focus_best:
+            y_re = _arr(m_rows, lambda r: r["rmspe_matched"]["esprit"]["deg"])
+            ds_plotted.append(y_re)
+            ax.plot(snrs, y_re, "^--", color="tab:orange", lw=1.6, ms=5, label="SubNet+ESPRIT (rmspe)")
+        ax.plot(snrs, y_pe, "^-", color="tab:blue", lw=2.2, ms=5.8, label="SubNet+ESPRIT (proj+WSD)")
+        ax.plot(snrs, y_cm, "s:", color="tab:olive", lw=1.4, ms=4.8, label="Classic MUSIC")
+        if not focus_best:
+            y_rmu = _arr(m_rows, lambda r: r["rmspe_matched"]["music"]["deg"])
+            ds_plotted.append(y_rmu)
+            ax.plot(snrs, y_rmu, "o--", color="tab:pink", lw=1.6, ms=5, label="SubNet+MUSIC (rmspe)")
+        ax.plot(snrs, y_pmu, "o-", color="tab:green", lw=2.2, ms=5.8, label="SubNet+MUSIC (proj+WSD)")
         ax.set_xticks(snrs)
         ax.set_xlabel("Actual Power SNR [dB]")
-        ax.set_yscale("log")
+        ys_ds = np.concatenate(ds_plotted)
+        _apply_clean_log_yaxis(ax, float(ys_ds.min()), float(ys_ds.max()))
         ax.set_title("Downstream Subspace Methods (Matched SNR)", fontweight="bold")
-        ax.legend(fontsize=7.6, loc="upper right")
+        ax.legend(fontsize=8.3 if focus_best else 7.6, loc="upper right")
 
         fig.suptitle(
             f"SNR Sweep Full Diagnostics — spacing_pos_shared (eta={eta:g} lambda, shared=True, 5000 MC/pt)",
             fontsize=12.5, fontweight="bold",
         )
         fig.tight_layout(rect=[0, 0, 1, 0.94])
+        out_dir.mkdir(parents=True, exist_ok=True)
         p_diag = out_dir / f"snr_sweep_diag_spacing_pos_shared_{eta_tag}_{cross_key}.png"
         fig.savefig(p_diag)
         plt.close(fig)
         print(f"[plot] saved -> {p_diag}")
+
+    if diag_only:
+        return
 
     # --- Markdown Report ---
     lines = [
@@ -251,8 +308,14 @@ def main():
     p.add_argument("--cross_key", default="train_5dB",
                    help="Which mid-SNR cross-eval key to plot in main figure (e.g. train_5dB or train_10dB)")
     p.add_argument("--out_dir", default=str(FIG_DIR))
+    p.add_argument("--diag_only", action="store_true", help="Only regenerate the 2x3 diagnostics PNG")
+    p.add_argument("--focus_best", action="store_true",
+                   help="Keep only SubNet proj+WSD, SBAC iter+nodil, and Classic baselines in diagnostics")
     args = p.parse_args()
-    generate_plots(args.subnet, args.sbac_fixed, args.sbac_nodil, args.cross_key, Path(args.out_dir))
+    generate_plots(
+        args.subnet, args.sbac_fixed, args.sbac_nodil, args.cross_key, Path(args.out_dir),
+        diag_only=args.diag_only, focus_best=args.focus_best,
+    )
 
 
 if __name__ == "__main__":
